@@ -1,61 +1,121 @@
-# Naya Sheher: Your First 7 Days
+<p align="center">
+  <img src="docs/banner.webp" width="100%" alt="The words Naya Sheher being painted over a busy street in Vadodara">
+</p>
 
-A 3D browser game about settling into a new city. It plays in a real part of Vadodara: Waghodia Road, New VIP Ring Road, Ajwa Road and Mahavir Road around Bapod Talav, built from OpenStreetMap data.
+<p align="center">
+  <b>You just moved to a new city. Everything is expensive and you know nobody.</b><br>
+  Naya Sheher is a 3D browser game about finding cheap, good shops you can trust, before you spend real money.
+</p>
 
-**The problem:** when students and workers move to a new city, they struggle to find a good and fairly priced laundry, grocery shop and vegetable seller, and don't know whose advice to trust.
+<p align="center">
+  <img src="docs/ticket.svg" width="760" alt="Bus ticket from home to Waghodia Road: 7 days, 2,500 rupees to spend, 6 locals who all sound sure">
+</p>
 
-**The game:** you have 7 days and ₹2,500. Walk the city, question AI locals and people passing by in your own words (typed or spoken, Hindi or English), test what they tell you, bargain with AI shopkeepers, and turn three good shops into *your* shops.
+## Watch the 1-minute demo
 
-## How it plays
+<a href="demo/naya-sheher-demo.mp4"><img src="docs/video.jpg" width="100%" alt="Play the demo video"></a>
 
-- Every local sounds sure. For each kind of shop, two people really know, two repeat the same false rumour, and two push a shop for personal gain.
-- Counting votes does not work. Asking for first-hand details, checking landmarks on foot and asking about the owner does.
-- Ask anyone what they recommend, what rating they give and which place is bad. It goes into your notebook, and a board that only you see appears above that shop.
-- You get 8 questions a day (small talk is free), and buying ends the day. A good shop visited twice becomes trusted.
-- Bargain by typing or picking a line. A good reason brings the price down in real steps, the same reason works only once, and every shopkeeper has a last price that never moves, however often you ask. Promise to come daily, really come back, and you get a regular price. An invented price from another shop is called out, a real one works.
-- The cheapest shop can be the worst one.
-- The ending shows who knew, who guessed and who had a hidden reason, and AI reviews your questioning. It also shows the money you saved.
-- Know a good street vendor? Open the map (M), press "Add a vendor", tap a green place and write the name, price and your rating. A stall with that name appears in the city, and you can visit and talk to the seller. Vendors are saved in your browser.
-- "Take it to your real city" turns it into a 7-day plan for the place you are really moving to.
+## The problem
 
-Controls: WASD or arrow keys to move, Shift to run, Space to jump, F to take or leave a vehicle, drag to look around, click to walk or drive there, E to interact, M for the map, Esc for settings (sound, AI voice, mic language, graphics).
+Students and workers who move to a new city need a laundry, a grocery shop and a vegetable seller in the first week. They don't know the fair price, and they don't know whose advice to trust. One wrong shop costs them money every week.
 
-## How AI is used
+## The game
 
-| Part | Job |
+You have 7 days and ₹2,500. Turn three good shops into *your* shops.
+
+<table>
+<tr>
+<td width="55%"><img src="docs/ask-locals.webp" alt="Asking Meena Aunty which kirana shop is good. She answers and the shop goes into the notebook"></td>
+<td>
+<h3>Ask the locals</h3>
+Type or talk, in Hindi or English. AI answers live, and Hindi voices read it aloud. Everybody sounds sure, but for each kind of shop two people really know, two repeat a rumour, and two get something for sending you there.
+</td>
+</tr>
+<tr>
+<td><img src="docs/bargain.webp" alt="Bargaining for rice. The price falls from 60 to 55 rupees per kg"></td>
+<td>
+<h3>Bargain in your own words</h3>
+A good reason brings the price down. The same reason works only once, and every shopkeeper has a secret last price. The cheapest shop can also be the worst one.
+</td>
+</tr>
+<tr>
+<td><img src="docs/real-map.webp" alt="The real roads are drawn on a map, then the map turns into the 3D city"></td>
+<td>
+<h3>Walk a real area</h3>
+Waghodia Road, New VIP Ring Road, Ajwa Road and Bapod Talav in Vadodara, built from OpenStreetMap. The shop names are invented, so no real business looks bad.
+</td>
+</tr>
+</table>
+
+More to find:
+
+- **Notebook:** what people told you is written down, and appears on a board above the shop that only you see.
+- **Your own vendors:** know a good street seller? Press M, add them to the map with a price and a rating, then visit them in the city.
+- **The truth:** the last screen shows who knew, who guessed and who had a hidden reason. AI reviews your questions.
+- **Your real move:** get a 7-day plan for the city you are really moving to.
+
+| Key | Action | Key | Action |
+|---|---|---|---|
+| <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | Move | <kbd>E</kbd> | Talk or enter |
+| <kbd>Shift</kbd> | Run | <kbd>F</kbd> | Take a vehicle |
+| <kbd>Space</kbd> | Jump | <kbd>M</kbd> | Map |
+| Drag | Look around | <kbd>Esc</kbd> | Settings |
+
+## How the AI works
+
+The AI talks. The game code decides. Nobody can sweet-talk the AI into a price below the secret limit or change which shops are good.
+
+```mermaid
+flowchart LR
+  You([You type or speak]) -->|voice| STT[Deepgram Nova-3<br>speech to text]
+  STT --> AI
+  You -->|text| AI[Groq or Claude<br>plays the person]
+  AI -->|line, mood, shop or argument| Code[Game code<br>price, quality, days]
+  Code --> City[3D city<br>and notebook]
+  AI -->|reply| TTS[Deepgram Flux<br>Hindi voices]
+  TTS --> City
+```
+
+| Who | What the AI does |
 |---|---|
-| Six locals (AI) | Each gets a personality, private facts and a private motive. They answer any question, dodge, get nervous, and confess when pressed. |
-| Eight people passing by (AI) | Each has one place they recommend and one they warn against. Some were really there, some only repeat what others say. |
-| Vendors you add (AI) | Talk about their stall using only what you wrote. A price you did not write is never made up. |
-| Shopkeepers (AI) | Each has a temper and bargains in their own words. The AI decides what kind of argument you made. The code decides the price, so nobody can talk the AI below the secret lowest price. |
-| Real city plan (AI) | Writes 7 days of steps, questions for locals and warning signs. It never names a real shop, because it cannot check one. |
-| Voice | Deepgram reads every reply aloud with real Hindi voices, one fixed voice per person, and turns your speech into text (Nova-3, Hindi and English mixed). Without a Deepgram key the browser voices speak and Whisper on Groq listens. |
-| Structured output | Each reply returns the spoken line, the shop recommended or warned against and a mood. The mood changes the character in 3D. |
-| Review (AI) | Reads the whole conversation against the truth and picks your sharpest question. |
-| Game code | Owns shop quality, prices, days and winning. The AI cannot change the truth. |
+| Six locals | Each has a personality, private facts and a motive. They dodge, get nervous, and confess when pressed. |
+| Eight people passing by | Each recommends one place and warns against another. Some were there, some only heard about it. |
+| Shopkeepers | Each has a temper. The AI judges your argument, the code sets the price. |
+| Vendors you add | Use only what you wrote. They never make up a price. |
+| Final review and city plan | Picks your sharpest question, and writes 7 days of steps without naming real shops. |
 
-If the AI cannot be reached, a short scripted reply keeps the game playable and is labelled on screen.
+If the AI cannot be reached, short scripted replies keep the game playable, and the screen says so.
 
 ## Run it
 
-Needs Node 22.9 or newer.
+You need Node 22.9 or newer.
 
-```
+```bash
+git clone https://github.com/manavaghera/naya-sheher.git
+cd naya-sheher
 npm install
-```
-
-Copy `.env.example` to `.env`, add your `GROQ_API_KEY` (or `ANTHROPIC_API_KEY` to use Claude) and your `DEEPGRAM_API_KEY` for the voices and the mic, then:
-
-```
+cp .env.example .env
 npm start
 ```
 
-Open http://localhost:4321. Run the rules check with `npm test`.
+Put your keys in `.env` before `npm start`, then open http://localhost:4321.
 
-## Deploy
+| Key | Used for |
+|---|---|
+| `GROQ_API_KEY` | The people and shopkeepers. `ANTHROPIC_API_KEY` works too, with Claude. |
+| `DEEPGRAM_API_KEY` | The voices and the mic. Without it, the browser speaks and Whisper on Groq listens. |
 
-Import the repository on Vercel with the "Other" preset and set `GROQ_API_KEY` (or `ANTHROPIC_API_KEY`) and `DEEPGRAM_API_KEY` as environment variables. `public/` is served as the site and `api/ai.js`, `api/speak.js` and `api/voice.js` as functions. The mic needs the Groq key. `CLAUDE_MODEL` is optional and defaults to `claude-opus-5-6`.
+`npm test` checks the game rules.
+
+**Deploy on Vercel:** import this repository with the "Other" preset, add the same keys under Environment Variables, and deploy.
+
+## What's next
+
+- Any area, not only Vadodara
+- Shops, prices and reviews added by people who live there, shared with everybody
 
 ## Built with
 
-Three.js, the Groq API (or the Claude API), the Deepgram API and plain JavaScript. Most of the city and every sound is generated in code; downloaded materials, people and props are credited in [ASSETS.md](ASSETS.md). Built with help from Claude Code.
+Three.js, Rapier physics, Groq or Claude, Deepgram and plain JavaScript, with no build step. Built in about 4 hours for a hackathon, with help from Claude Code.
+
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Models, materials, typefaces and other credits are in [ASSETS.md](ASSETS.md).
