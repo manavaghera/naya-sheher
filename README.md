@@ -13,7 +13,7 @@
 
 ## Watch the 1-minute demo
 
-<a href="demo/naya-sheher-demo-720p.mp4"><img src="docs/video.jpg" width="100%" alt="Play the demo video"></a>
+<a href="https://cdn.jsdelivr.net/gh/manavaghera/naya-sheher@main/demo/naya-sheher-demo-720p.mp4"><img src="docs/video.jpg" width="100%" alt="Play the demo video"></a>
 
 Click the picture to play it, or [download it in full quality](https://github.com/manavaghera/naya-sheher/raw/main/demo/naya-sheher-demo.mp4) (1080p, 23 MB).
 
