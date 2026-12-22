@@ -1,14 +1,29 @@
-import { createStreet, MAP } from './street.js';
+import { createStreet } from './street.js';
+import { createCityMap } from './citymap.js';
+import { createVendors } from './vendors.js';
 import {
-  DAYS, QUESTIONS_PER_DAY, START_MONEY, NEEDS, SHOPS, LOCALS, ROLE_LABEL,
-  makeWorld, newGame, useQuestion, visitShop, trustedShops, shopById,
+  DAYS, QUESTIONS_PER_DAY, NEEDS, SHOPS, LOCALS, PASSERS, PEOPLE, ROLE_LABEL,
+  makeWorld, newGame, useQuestion, visitShop, trustedShops, shopById, canBargain, findReview, isSmallTalk,
 } from './game.js';
+import { createBargain } from './shop.js';
+import { createPlan } from './plan.js';
+import { createNotebook } from './notebook.js';
+import { createMic, createSpeaker } from './voice.js';
+import { createSound } from './sound.js';
+import { createSettings } from './settings.js';
+import { icon } from './icons.js';
 
 const $ = (id) => document.getElementById(id);
-const STARTERS = ['Which barber should I go to?', 'Where do you buy vegetables?', 'Which kirana shop is good?', 'When did you last go there yourself?'];
+const STARTERS = {
+  local: ['How are you?', 'Which laundry should I go to?', 'Where do you buy vegetables?', 'Which kirana shop is good?', 'Which place is bad?', 'When did you last go there yourself?', 'What is a fair price there?'],
+  passer: ['How are you?', 'Which place do you recommend?', 'What rating do you give it?', 'Which place is bad?', 'Have you been there yourself?'],
+  vendor: ['How are you?', 'What do you have today?', 'What is the price?', 'I will come daily. Any discount?'],
+};
 
-let game, world, log, pins, results, talking, near, street;
+let game, world, log, results, talking, near, street, reviewed;
 let busy = false;
+const vendorLog = []; // talks with the player's own vendors. They are not part of the puzzle.
+const personOf = (id) => PEOPLE[id] || vendors.person(id);
 
 // All text goes in through textContent, so AI replies can never inject HTML.
 function el(tag, props = {}, ...children) {
@@ -16,13 +31,19 @@ function el(tag, props = {}, ...children) {
   node.append(...children);
   return node;
 }
+for (const node of document.querySelectorAll('[data-icon]')) node.prepend(icon(node.dataset.icon));
+// "Talk to Kabir (E)" gets a drawn key.
+function keyed(button, text) {
+  const [, words, key] = text.match(/^(.*?)(?: \((\w+)\))?$/);
+  button.replaceChildren(words, ...(key ? [el('kbd', { textContent: key })] : []));
+}
 const rupees = (n) => `${n < 0 ? '-' : ''}₹${Math.abs(n).toLocaleString('en-IN')}`;
 
 async function callAI(body) {
   const response = await fetch('/api/ai', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ seed: game.seed, ...body }),
+    body: JSON.stringify({ seed: game?.seed ?? 0, ...body }),
     signal: AbortSignal.timeout(60_000),
   });
   const data = await response.json();
@@ -33,132 +54,54 @@ async function callAI(body) {
 function showCard(wide, ...children) {
   $('card').className = wide ? 'wide' : '';
   $('card').replaceChildren(...children);
-  $('map-toggle').classList.remove('big');
+  cityMap.shut();
   $('overlay').hidden = false;
   $('card').focus();
-  street.setPaused(true);
+  street?.setPaused(true);
 }
 function hideCard() {
   $('overlay').hidden = true;
-  street.setPaused(false);
+  street?.setPaused(!$('home').hidden);
 }
 
 function drawHud() {
-  $('day').textContent = `${game.day} / ${DAYS}`;
+  $('day').textContent = `${game.day} of ${DAYS}`;
+  // The conductor punches one hole a day.
+  $('punches').replaceChildren(...Array.from({ length: DAYS }, (_, i) => el('i', { className: i < game.day ? 'on' : '' })));
   $('money').textContent = rupees(game.money);
-  $('questions').textContent = `${game.questions} left`;
-  $('trusted').textContent = `${trustedShops(game, world).length} / 3`;
+  $('questions').textContent = game.questions;
+  $('saved').textContent = rupees(game.saved);
+  $('trusted').textContent = `${trustedShops(game, world).length} of 3`;
   street.setTime(1 - game.questions / QUESTIONS_PER_DAY);
 
-  $('notes').replaceChildren(...Object.entries(NEEDS).flatMap(([need, info]) => {
-    const rows = SHOPS.filter((s) => s.need === need && (pins[s.id]?.size || results[s.id])).map((s) => {
-      const who = [...(pins[s.id] || [])].map((l) => LOCALS[l].name).join(', ');
-      const r = results[s.id];
-      const row = el('li', {}, el('b', { textContent: s.name }));
-      if (who) row.append(el('div', { textContent: `Recommended by ${who}` }));
-      if (r) row.append(el('div', { className: r.good ? 'good' : 'bad', textContent: r.trusted ? '★ Trusted' : r.good ? '✓ Good. Visit once more to become a regular' : '✗ Bad experience' }));
-      return row;
-    });
-    return [el('h3', { textContent: `${info.icon} ${info.label}` }), rows.length ? el('ul', {}, ...rows) : el('p', { textContent: 'No leads yet' })];
-  }));
-}
-
-const MAP_COLOR = { barber: '#1583a8', kirana: '#c9651f', sabzi: '#1f8a58' };
-const PLACE_NAME = { pg: 'Your PG', park: 'Gandhi Park', office: 'Tech Office', station: 'Station', garden: 'Flower Garden', lake: 'Sursagar Lake' };
-
-function drawMap() {
-  const canvas = $('map');
-  const c = canvas.getContext('2d');
-  const big = $('map-toggle').classList.contains('big');
-  const X = (x) => ((x + 52) / 104) * canvas.width;
-  const Y = (z) => ((z + 35) / 92) * canvas.height;
-  const text = (value, x, y, color, size) => {
-    c.fillStyle = color;
-    c.font = `700 ${size}px system-ui, sans-serif`;
-    c.fillText(value, x, y, 110);
-  };
-  c.textAlign = 'center';
-  c.textBaseline = 'middle';
-  c.fillStyle = '#2b1b4d';
-  c.fillRect(0, 0, canvas.width, canvas.height);
-  c.fillStyle = '#ffd9a0';
-  c.fillRect(0, Y(40), canvas.width, canvas.height);
-  c.fillStyle = '#22b8d8';
-  c.fillRect(0, Y(54), canvas.width, canvas.height);
-  c.fillStyle = '#6a5a94';
-  for (const z of MAP.roadsZ) c.fillRect(0, Y(z) - 20, canvas.width, 40);
-  for (const x of MAP.roadsX) c.fillRect(X(x) - 13, 0, 26, Y(37));
-
-  for (const { kind, x, z } of MAP.places) {
-    c.fillStyle = kind === 'lake' ? '#6bb8d9' : kind === 'park' || kind === 'garden' ? '#9cc46f' : '#c9a79a';
-    c.fillRect(X(x) - 58, Y(z) - 38, 116, 62);
-    if (big) text(PLACE_NAME[kind], X(x), Y(z) - 12, '#2a1a12', 16);
-  }
-  for (const { shop, x, z } of MAP.shops) {
-    c.fillStyle = MAP_COLOR[shop.need];
-    c.fillRect(X(x) - 58, Y(z) - 38, 116, 62);
-    text(NEEDS[shop.need].icon, X(x), Y(z) - (big ? 18 : 6), '#fff', big ? 24 : 46);
-    if (big) text(shop.name, X(x), Y(z) + 10, '#fff', 15);
-    const r = results[shop.id];
-    if (r) text(r.trusted ? '⭐' : r.good ? '👍' : '👎', X(x) + 48, Y(z) - 34, '#000', big ? 28 : 48);
-  }
-  for (const [id, [x, z]] of Object.entries(MAP.locals)) {
-    c.fillStyle = '#ffd23f';
-    c.beginPath();
-    c.arc(X(x), Y(z), big ? 9 : 15, 0, 7);
-    c.fill();
-    if (big) text(LOCALS[id].name, X(x), Y(z) + 20, '#ffe9a8', 15);
-  }
-  c.fillStyle = '#22e6ff';
-  for (const [x, z] of street.getVehicles()) c.fillRect(X(x) - 7, Y(z) - 7, 14, 14);
-  const p = street.getPlayer();
-  c.save();
-  c.translate(X(p.x), Y(p.z));
-  c.rotate(Math.PI - p.angle);
-  c.fillStyle = '#ff2e88';
-  c.strokeStyle = '#fff';
-  c.lineWidth = 5;
-  c.beginPath();
-  const s = big ? 1 : 1.7;
-  c.moveTo(0, -20 * s);
-  c.lineTo(14 * s, 14 * s);
-  c.lineTo(-14 * s, 14 * s);
-  c.closePath();
-  c.stroke();
-  c.fill();
-  c.restore();
-}
-
-function toggleMap(open = !$('map-toggle').classList.contains('big')) {
-  if (!game || talking || !$('overlay').hidden) return;
-  $('map-toggle').classList.toggle('big', open);
-  street.setPaused(open);
-  drawMap();
+  notebook.draw(game, results, vendors.list);
 }
 
 function onNear(target) {
   near = target;
   const button = $('prompt');
-  button.hidden = !target || Boolean(talking);
+  button.hidden = !target || Boolean(talking) || bargain.active;
   if (!target) return;
-  if (target.type === 'local') {
-    button.textContent = `Talk to ${LOCALS[target.id].name} (E)`;
+  if (target.type !== 'shop') {
+    keyed(button, `Talk to ${personOf(target.id).name} (E)`);
     return;
   }
   const shop = shopById(target.id);
-  button.textContent = game?.visits[shop.id] >= 2 ? `${shop.name} is already yours` : `Look at ${shop.name} (E)`;
+  const mine = game && trustedShops(game, world).some((s) => s.id === shop.id);
+  keyed(button, mine ? `${shop.name} is already yours` : game?.visits[shop.id] >= 2 ? `${shop.name}: bad twice, try another`
+    : game?.closed[shop.id] === game?.day ? `${shop.name}: come back tomorrow` : `Go into ${shop.name} (E)`);
 }
 
 function onRide(text) {
   $('ride').hidden = !text;
-  if (text) $('ride').textContent = text;
+  if (text) keyed($('ride'), text);
 }
 
 function interact(target) {
-  if (!target || busy || talking) return;
+  if (!target || busy || talking || bargain.active) return;
   $('hint').hidden = true;
-  if (target.type === 'local') openChat(target.id);
-  else if (!(game.visits[target.id] >= 2)) confirmVisit(target.id);
+  if (target.type !== 'shop') openChat(target.id);
+  else if (canBargain(game, target.id)) bargain.open(target.id);
 }
 
 function addMessage(kind, text) {
@@ -168,17 +111,22 @@ function addMessage(kind, text) {
   return node;
 }
 
+// The box shrinks when the price board or the ready-made lines appear. The newest line stays in view.
+new ResizeObserver(() => { $('messages').scrollTop = $('messages').scrollHeight; }).observe($('messages'));
+
 function openChat(id) {
-  $('map-toggle').classList.remove('big');
+  cityMap.shut();
   $('map-toggle').hidden = true;
   talking = id;
-  street.setPaused(true);
+  street?.setPaused(true, true);
   $('prompt').hidden = true;
-  $('chat-name').textContent = LOCALS[id].name;
-  $('chat-job').textContent = LOCALS[id].job;
+  const { name, job, vendor } = personOf(id);
+  $('chat').dataset.paint = vendor ? 'vendor' : PASSERS[id] ? 'passer' : 'local';
+  $('chat-name').textContent = name;
+  $('chat-job').textContent = PASSERS[id] ? `${job}, passing by` : job;
   $('messages').replaceChildren();
-  const past = log.filter((t) => t.local === id);
-  if (!past.length) addMessage('note', `${LOCALS[id].name} looks up. Ask in your own words.`);
+  const past = (vendor ? vendorLog : log).filter((t) => t.local === id);
+  if (!past.length) addMessage('note', vendor ? 'You added this vendor, so talking is free. Ask in Hindi or English.' : `${name} ${PASSERS[id] ? 'stops for you' : 'looks up'}. Ask in Hindi or English. Small talk is free.`);
   for (const t of past) {
     addMessage('me', t.q);
     addMessage('them', t.a);
@@ -190,47 +138,58 @@ function openChat(id) {
 
 function closeChat() {
   if (busy) return;
+  hushVoices();
   $('chat').hidden = true;
   $('map-toggle').hidden = false;
   talking = null;
-  street.setPaused(false);
+  street?.setPaused(false);
   onNear(near);
   document.activeElement?.blur();
 }
 
 function drawAsk() {
-  const none = game.questions < 1;
-  $('question').disabled = busy || none;
-  $('ask').querySelector('button').disabled = busy || none;
-  $('question').placeholder = none ? 'No questions left today. Visit a shop to end the day.' : 'Ask anything in your own words…';
-  $('starters').replaceChildren(...(none || busy ? [] : STARTERS.map((text) => el('button', { type: 'button', textContent: text, onclick: () => ask(text) }))));
+  const vendor = !PEOPLE[talking];
+  const none = game.questions < 1 && !vendor;
+  $('question').disabled = $('mic').disabled = $('send').disabled = busy;
+  $('question').placeholder = none ? 'No questions left today, only small talk' : 'Ask in Hindi or English…';
+  $('starters').replaceChildren(...(busy ? [] : STARTERS[vendor ? 'vendor' : PASSERS[talking] ? 'passer' : 'local'].slice(0, none ? 1 : 9).map((text) => el('button', { type: 'button', textContent: text, onclick: () => ask(text) }))));
 }
 
 async function ask(text) {
   const question = text.trim();
-  if (!question || busy || !useQuestion(game)) return;
+  if (!question || busy || !talking) return;
   const local = talking;
+  const { name, vendor } = personOf(local);
+  const talks = vendor ? vendorLog : log;
+  const free = Boolean(vendor) || isSmallTalk(question);
+  if (!free && !useQuestion(game)) return void addMessage('note', 'No questions left today. Buy at a shop to end the day. Small talk is still free.');
+  hushVoices();
   busy = true;
   $('question').value = '';
   addMessage('me', question);
-  const waiting = addMessage('note', `${LOCALS[local].name} is thinking…`);
+  const waiting = addMessage('note', `${name} is thinking…`);
   drawAsk();
   drawHud();
   try {
     const answer = await callAI({
-      type: 'chat', local, question,
-      visited: Object.keys(game.visits),
-      log: log.filter((t) => t.local === local).slice(-12),
+      ...(vendor ? { type: 'vendor', vendor } : { type: 'chat', local, visited: Object.keys(game.visits) }), question,
+      log: talks.filter((t) => t.local === local).slice(-12),
     });
     waiting.remove();
     addMessage('them', answer.reply);
-    if (answer.scripted) addMessage('note', 'AI is unreachable, so this reply was scripted.');
-    log.push({ local, q: question, a: answer.reply });
+    if (answer.scripted && !$('messages').textContent.includes('AI is unreachable')) addMessage('note', 'AI is unreachable, so these replies are scripted.');
+    talks.push({ local, q: question, a: answer.reply });
     street.setMood(local, answer.mood);
-    if (answer.mood === 'nervous') addMessage('note', `${LOCALS[local].name} looks nervous.`);
-    if (answer.recommends !== 'none') (pins[answer.recommends] ??= new Set()).add(local);
+    speak(local, answer);
+    if (answer.mood === 'nervous') addMessage('note', `${name} looks nervous.`);
+    for (const [shop, up] of [[answer.recommends, true], [answer.warns, false]]) {
+      const review = findReview(world, local, shop, up);
+      if (!review || !notebook.add(local, review, results[shop])) continue;
+      addMessage(up ? 'note good' : 'note bad', `Noted: ${shopById(shop).name} ${review.stars}/5. ${review.text}.`);
+      sound.play('note');
+    }
   } catch (error) {
-    game.questions++;
+    if (!free) game.questions++;
     waiting.textContent = `${error.message || 'No reply'}. Your question was not used up.`;
     $('question').value = question;
   }
@@ -240,35 +199,47 @@ async function ask(text) {
   $('question').focus();
 }
 
-function confirmVisit(id) {
-  const shop = shopById(id);
-  const back = game.visits[id];
-  showCard(false,
-    el('h1', { textContent: `${NEEDS[shop.need].icon} ${shop.name}` }),
-    el('p', { textContent: `Next to the ${shop.landmark}.` }),
-    el('p', { textContent: back ? 'You have been here before.' : 'You have never been here. From outside, every shop looks fine.' }),
-    el('p', {}, 'Going in spends money and ', el('b', { textContent: `ends Day ${game.day}` }), game.questions ? `. You still have ${game.questions} questions today.` : '.'),
-    el('div', { className: 'actions' },
-      el('button', { textContent: 'Go in', onclick: () => visit(id) }),
-      el('button', { className: 'quiet', textContent: 'Keep looking', onclick: hideCard })));
-}
-
-function visit(id) {
-  const result = visitShop(game, world, id);
+function visit(deal) {
+  const id = deal.shop;
+  const result = visitShop(game, world, id, deal);
   if (!result) return hideCard();
+  $('map-toggle').hidden = false;
   results[id] = result;
-  street.setBadge(id, result.trusted ? '⭐' : result.good ? '👍' : '👎');
+  notebook.drawBoard(id, result);
+  sound.play(result.good ? 'deal' : 'bad');
+  street.setBadge(id, result.trusted ? 'star' : result.good ? 'up' : 'down');
   drawHud();
+  const { unit } = NEEDS[result.shop.need];
   const title = result.trusted ? 'You are a regular now' : result.good ? 'This place is good' : 'That went badly';
+  const cheap = !result.good && result.saved > 0 ? 'A low price does not help when the work is bad.' : '';
   showCard(false,
     el('h1', { className: result.good ? 'good' : 'bad', textContent: title }),
     el('p', { textContent: result.text }),
-    el('p', { textContent: `Paid ${rupees(result.cost)}, plus ₹80 for food and travel. ${rupees(game.money)} left.` }),
-    result.good && !result.trusted ? el('p', { textContent: 'Come back once more to become a regular.' }) : '',
+    el('p', {}, `Paid ${rupees(result.cost)} (${rupees(result.price)} per ${unit}), plus ₹80 for food and travel. `,
+      result.saved ? el('b', { className: 'good', textContent: `Bargaining saved you ${rupees(result.saved)}. ` }) : 'You paid the first price he said. ', `${rupees(game.money)} left.`),
+    cheap ? el('p', { textContent: cheap }) : '',
+    result.good && !result.trusted ? el('p', { textContent: result.promised ? 'You promised to come daily. Keep your word and he will give you a regular price.' : 'Come back once more to become a regular.' }) : '',
     el('div', { className: 'actions' }, el('button', {
       textContent: game.over ? 'See the truth' : `Start Day ${game.day}`,
-      onclick: game.over ? ending : () => { street.resetPlayer(); hideCard(); },
+      onclick: game.over ? ending : () => { street.resetPlayer(); hideCard(); onNear(near); },
     })));
+}
+
+function leftShop(id, price) {
+  $('map-toggle').hidden = false;
+  street?.setPaused(false);
+  drawHud();
+  onNear(near);
+  document.activeElement?.blur();
+  toast(`Noted: ${shopById(id).name} said ${rupees(price)}. Use it to bargain elsewhere.`);
+}
+
+let toastTimer;
+function toast(text) {
+  $('hint').textContent = text;
+  $('hint').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('hint').hidden = true; }, 5000);
 }
 
 function ending() {
@@ -277,96 +248,242 @@ function ending() {
   const titles = { win: 'This city feels like home', time: 'The week is over', broke: 'You ran out of money' };
   const review = el('div', {}, el('p', { textContent: log.length ? 'Reviewing your questions…' : 'You did not question anybody. Next time, ask before you walk in.' }));
 
-  const head = el('tr', {}, el('th', { textContent: 'Local' }), ...Object.values(NEEDS).map((n) => el('th', { textContent: `${n.icon} ${n.label}` })));
+  const head = el('tr', {}, el('th', { textContent: 'Local' }), ...Object.values(NEEDS).map((n) => el('th', {}, icon(n.icon), n.label)));
+  const met = Object.keys(PASSERS).filter((id) => log.some((t) => t.local === id));
   const rows = Object.entries(LOCALS).map(([id, local]) => el('tr', {}, el('th', { textContent: local.name }),
     ...Object.keys(NEEDS).map((need) => {
       const claim = world.claims[id][need];
       const reason = { knows: 'Goes there every week.', guess: 'Has never been there.', commission: `Because ${local.tie}.` }[claim.role];
       return el('td', {}, el('b', { textContent: shopById(claim.shop).name }),
-        el('span', { className: claim.role === 'knows' ? 'good' : 'bad', textContent: `${claim.role === 'knows' ? '✓' : '✗'} ${ROLE_LABEL[claim.role]}. ` }), reason);
+        el('span', { className: claim.role === 'knows' ? 'good' : 'bad', textContent: `${ROLE_LABEL[claim.role]}. ` }), reason);
     })));
 
   showCard(true,
     el('h1', { className: won ? 'good' : 'bad', textContent: titles[game.over] }),
     el('p', { textContent: `You found ${count} of 3 trusted places with ${rupees(game.money)} left after ${game.day} days.` }),
+    el('p', { className: 'saved' }, 'Bargaining saved you ', el('b', { textContent: rupees(game.saved) }), game.saved ? '. In a real month, that adds up.' : '. Next time, never take the first price.'),
     el('h2', { textContent: 'Who really knew?' }),
     el('div', { className: 'table' }, el('table', {}, el('thead', {}, head), el('tbody', {}, ...rows))),
+    met.length ? el('p', {}, el('b', { textContent: 'Passing by: ' }), met.map((id) => `${PASSERS[id].name} ${world.reviews[id][0].been ? 'had really been there' : 'only repeated what others say'}`).join(', '), '.') : '',
     el('h2', { textContent: 'Your questioning' }), review,
-    el('div', { className: 'actions' }, el('button', { textContent: 'Move to another city', onclick: start })));
+    el('div', { className: 'actions' },
+      el('button', { textContent: 'Take it to your real city', onclick: () => plan.form(ending) }),
+      el('button', { className: 'quiet', textContent: 'Play again in a new city', onclick: start })));
 
   if (!log.length) return;
+  // Coming back from the plan shows the same review instead of asking the AI again.
+  if (reviewed) return showReview(review, reviewed);
+  const played = game;
   callAI({ type: 'debrief', log }).then((d) => {
-    review.replaceChildren(
-      d.best_question ? el('p', {}, el('b', { textContent: 'Sharpest question: ' }), `“${d.best_question}”`) : '',
-      el('p', { textContent: d.why }),
-      el('p', {}, el('b', { textContent: 'In real life: ' }), d.tip));
+    if (played === game) reviewed = d;
+    showReview(review, d);
   }).catch(() => {
     review.replaceChildren(el('p', { textContent: 'The AI review is unavailable. Compare the table with your notebook to see who fooled you.' }));
   });
 }
 
+function showReview(box, d) {
+  box.replaceChildren(
+    d.best_question ? el('p', {}, el('b', { textContent: 'Sharpest question: ' }), `“${d.best_question}”`) : '',
+    el('p', { textContent: d.why }),
+    el('p', {}, el('b', { textContent: 'In real life: ' }), d.tip));
+}
+
 function start() {
+  reviewed = null;
   game = newGame(Math.floor(Math.random() * 1e9));
   world = makeWorld(game.seed);
   log = [];
-  pins = {};
   results = {};
   talking = null;
+  notebook.clear();
   for (const s of SHOPS) street.setBadge(s.id, null);
-  for (const l of Object.keys(LOCALS)) street.setMood(l, 'friendly');
+  for (const l of Object.keys(PEOPLE)) street.setMood(l, 'friendly');
   street.resetPlayer();
-  $('hud').hidden = $('map-toggle').hidden = $('notebook').hidden = $('hint').hidden = false;
+  sound.wake();
+  $('hud').hidden = $('map-toggle').hidden = $('notebook').hidden = $('hint').hidden = $('gear').hidden = false;
+  $('home').hidden = true;
   $('notebook').open = innerWidth > 760;
   drawHud();
   hideCard();
 }
 
-$('ask').addEventListener('submit', (e) => { e.preventDefault(); ask($('question').value); });
-$('chat-close').addEventListener('click', closeChat);
+/* ---------- Voice, sound and settings ---------- */
+
+const sound = createSound();
+const settings = createSettings({
+  $, el, onChange: applySetting, canRestart: () => Boolean(game),
+  onOpen() { hushVoices(); cityMap.shut(); street?.setPaused(true); },
+  onClose() { street?.setPaused(Boolean(talking) || bargain.active || !$('overlay').hidden || !$('home').hidden); },
+  onRestart() {
+    if (bargain.active) bargain.close();
+    if (talking) closeChat();
+    start();
+  },
+});
+const vendors = createVendors({
+  $, el,
+  onChange(list) {
+    street.setVendors(list);
+    if (game) drawHud();
+  },
+});
+const cityMap = createCityMap({
+  $, el, vendors, getStreet: () => street, getResults: () => results,
+  canOpen: () => Boolean(game) && !talking && !bargain.active && $('overlay').hidden,
+  onAdded: () => sound.play('note'),
+});
+const notebook = createNotebook({ $, el, rupees, showBoard: (...args) => street.setNotes(...args) });
+
+let speaking = null;
+let warnedVoice = false;
+const speaker = createSpeaker({
+  getSpeed: () => Number(settings.values.voiceSpeed),
+  onTalking(on) {
+    sound.hush(on);
+    if (speaking) street.say(speaking.id, on ? speaking.seconds : 0);
+  },
+  onNoVoice() {
+    if (warnedVoice) return;
+    warnedVoice = true;
+    addMessage('note', 'No voice is available right now. The replies stay in writing.');
+  },
+});
+// Reads a reply aloud if the player turned that on. Shopkeepers are known by their shop.
+function speak(id, { reply, voice }) {
+  if (!settings.values.aiVoice) return;
+  const people = [...Object.keys(PEOPLE), ...SHOPS.map((s) => s.id)];
+  const woman = Boolean(personOf(id)?.woman);
+  speaking = { id, seconds: reply.length / 12 };
+  speaker.speak({ reply, voice }, { who: id, woman, tone: ((people.indexOf(id) * 7) % 5) / 2 - 1 });
+}
+function hushVoices() {
+  speaker.stop();
+  mic.cancel();
+}
+
+const mic = createMic({
+  getLanguage: () => settings.values.micLanguage,
+  onText(text) {
+    const box = $('question');
+    box.value = `${box.value} ${text}`.trim().slice(0, box.maxLength);
+    if (!box.disabled) box.focus();
+  },
+  onError: (text) => addMessage('note', text),
+  onState(state) {
+    $('mic').className = state;
+    $('mic').setAttribute('aria-label', state === 'listening' ? 'Stop listening' : 'Speak instead of typing');
+    $('question').placeholder = { listening: 'Listening… speak now', writing: 'Writing what you said…' }[state] || 'Type, or press the mic';
+    if (state === 'listening') speaker.stop();
+    sound.hush(state === 'listening');
+  },
+});
+$('mic').addEventListener('click', () => mic.toggle());
+
+function applySetting(key, value) {
+  if (key === 'graphics') street.setQuality(value, true);
+  else if (key === 'look') street.setLookSpeed(value / 100);
+  else if (key === 'reviews') street.showNotes(value);
+  else if (key === 'aiVoice') {
+    if (!value) speaker.stop();
+    else if (settings.isOpen) speaker.speak({ reply: 'Hello beta! I will read the replies to you.' }, { who: 'aunty', woman: true });
+  } else if (['volume', 'city', 'action'].includes(key)) sound.set(key, value);
+}
+$('gear').addEventListener('click', () => settings.open());
+for (const type of ['pointerdown', 'keydown']) addEventListener(type, () => sound.wake());
+document.addEventListener('visibilitychange', () => (document.hidden ? sound.sleep() : sound.wake()));
+
+const plan = createPlan({ el, callAI, showCard });
+const bargain = createBargain({
+  $, el, rupees, callAI, addMessage, speak, hushVoices, about: (id) => notebook.about(id), getGame: () => game, getWorld: () => world,
+  setMood: (id, mood) => street.setMood(id, mood),
+  onOpen() {
+    cityMap.shut();
+    $('map-toggle').hidden = $('prompt').hidden = $('hint').hidden = true;
+    street?.setPaused(true, true);
+  },
+  onBuy: visit, onLeave: leftShop,
+});
+
+$('ask').addEventListener('submit', (e) => { e.preventDefault(); (bargain.active ? bargain.say : ask)($('question').value); });
+$('chat-close').addEventListener('click', () => (bargain.active ? bargain.leave() : closeChat()));
 $('prompt').addEventListener('click', () => interact(near));
 $('ride').addEventListener('click', () => {
   street.toggleRide();
   $('ride').blur();
 });
 addEventListener('keydown', (e) => { 
-  if (e.key === 'Escape') talking ? closeChat() : toggleMap(false);
-  if (e.key.toLowerCase() === 'm' && !e.repeat && !e.ctrlKey && e.target.tagName !== 'INPUT') toggleMap();
+  if (settings.isOpen || vendors.isOpen) return;
+  if (e.key === 'Escape') bargain.active ? bargain.leave() : talking ? closeChat() : cityMap.isBig ? cityMap.back() : settings.open();
+  if (e.key.toLowerCase() === 'm' && !e.repeat && !e.ctrlKey && e.target.tagName !== 'INPUT') cityMap.toggle();
 });
-$('map-toggle').addEventListener('click', () => {
-  toggleMap();
-  $('map-toggle').blur();
-});
-setInterval(() => { if (game && !$('map-toggle').hidden) drawMap(); }, 120);
+setInterval(() => { if (game && !$('map-toggle').hidden) cityMap.draw(); }, 120);
+
+/* ---------- Home screen ---------- */
+
+// The stub is torn off the ticket, then the game starts.
+function board() {
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  $('home').classList.add('leaving');
+  sound.wake();
+  setTimeout(() => {
+    start();
+    $('home').classList.remove('leaving');
+  }, calm ? 0 : 380);
+}
+
+function howToPlay() {
+  const step = (name, fade, title, text) => el('li', {}, el('span', { className: 'tile', style: `--fade: var(--${fade})` }, icon(name)), el('b', { textContent: title }), el('span', { textContent: text }));
+  const key = (k, what) => el('span', {}, el('kbd', { textContent: k }), ` ${what}`);
+  showCard(true,
+    el('h1', { textContent: 'How to play' }),
+    el('ul', { className: 'steps' },
+      step('ask', 'peacock', 'Ask around', `Talk to anybody, by typing or by mic, in Hindi or English. Some know, some repeat a rumour, some earn from sending you. You get ${QUESTIONS_PER_DAY} questions a day.`),
+      step('look', 'river', 'Check what they say', 'Ratings go into your notebook and above the shops. Do not only count stars. Ask who really went there.'),
+      step('tag', 'sunset', 'Bargain', 'Talk the price down in your own words. Every shopkeeper has a last price. Buying ends the day.'),
+      step('back', 'leaf', 'Come back', 'Go to a good shop twice and it becomes your shop. Find three to win.'),
+      step('other', 'sunset', 'Add your own vendor', 'Know a good street vendor? Open the map and put them in the city.')),
+    el('h2', { textContent: 'Keys' }),
+    el('p', { className: 'keys' }, key('WASD', 'move'), key('Shift', 'run'), key('Space', 'jump'), key('E', 'talk or enter'), key('F', 'ride'), key('M', 'map'), key('Esc', 'settings')),
+    el('div', { className: 'actions' }, el('button', { textContent: 'Get off the bus', onclick() { hideCard(); board(); } }), el('button', { className: 'quiet', textContent: 'Back', onclick: hideCard })));
+}
+
+function ready() {
+  if (!$('ticket').disabled) return;
+  $('ticket').disabled = false;
+  $('ticket-word').textContent = 'Get off the bus';
+}
+$('ticket').addEventListener('click', board);
+$('home-how').addEventListener('click', howToPlay);
+$('home-plan').addEventListener('click', () => plan.form(hideCard));
+$('home-settings').addEventListener('click', () => settings.open());
 
 try {
-  const picker = $('quality').querySelector('select');
+  // The signs in the street are painted with these typefaces, so they come first. A slow network does not hold the game back.
+  await Promise.race([Promise.all(['40px Shrikhand', '700 40px "Hind Vadodara"', '700 40px Kalam', '400 40px Kalam'].map((font) => document.fonts.load(font, 'Naya ₹ નવું'))).catch(() => {}), new Promise((done) => setTimeout(done, 2500))]);
   street = createStreet($('street'), {
-    onNear, onInteract: interact, onRide,
+    onNear, onInteract: interact, onRide, onBump: (name, loud) => sound.play(name, loud),
     onLoad(done) {
       $('loaded').value = done;
       $('loading').hidden = done >= 1;
+      document.querySelector('.track').style.setProperty('--done', done);
+      if (done >= 1) ready();
     },
-    onQuality(level) { picker.value = level === 'lowest' ? 'low' : level; },
   });
-  picker.addEventListener('change', () => {
-    street.setQuality(picker.value, true);
-    try { localStorage.setItem('quality', picker.value); } catch { /* private mode: the choice lasts for this visit */ }
-    picker.blur();
-  });
-  try {
-    const saved = localStorage.getItem('quality');
-    if (saved) street.setQuality(saved, true);
-  } catch { /* private mode */ }
-  showCard(false,
-    el('h1', { className: 'title', textContent: 'Naya Sheher' }),
-    el('p', { textContent: `You just moved to a new city. You have ${DAYS} days and ${rupees(START_MONEY)} to find a barber, a kirana shop and a vegetable seller you can trust.` }),
-    el('p', { textContent: 'Six locals across the city will help, and all of them sound sure. Each one truly knows only one kind of shop, repeats a rumour about another, and has a hidden reason for the third.' }),
-    el('ul', {},
-      el('li', { textContent: `Ask up to ${QUESTIONS_PER_DAY} questions a day, in your own words.` }),
-      el('li', { textContent: 'Do not just count votes: two people can repeat the same rumour. Press for details and check the landmark they mention with your own eyes.' }),
-      el('li', { textContent: 'Visit one shop a day. Go to a good shop twice and it becomes yours.' })),
-    el('div', { className: 'actions' }, el('button', { textContent: 'Get off the bus', onclick: start })));
+  settings.apply();
+  street.setVendors(vendors.list.filter((v) => vendors.fits(v)));
+  vendors.settle(() => street.freeCells());
+  let before = performance.now();
+  (function listen(now) {
+    requestAnimationFrame(listen);
+    if (now) sound.update(Math.min(0.1, (now - before) / 1000), street.getScene());
+    before = now || before;
+  })();
+  street?.setPaused(true);
+  setTimeout(ready, 12_000); // the simple city is enough to start with
 } catch (error) {
   console.error(error);
+  $('home').hidden = true;
+  $('overlay').hidden = false;
   $('card').replaceChildren(el('h1', { textContent: '3D is not available' }), el('p', { textContent: 'This game needs WebGL. Try a recent version of Chrome, Edge or Firefox with hardware acceleration on.' }));
 }

@@ -1,32 +1,16 @@
 // Moves the rigged people. Every bone rests unrotated in body space, so a pose is a list of directions.
 import * as THREE from 'three';
+import { gait, footAt, hipsAt, mix, smooth } from './gait.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
 const X = V(1, 0, 0);
 const Y = V(0, 1, 0);
+const Z = V(0, 0, 1);
+const tmp = new THREE.Quaternion();
+const q2 = new THREE.Quaternion();
 const clamp = THREE.MathUtils.clamp;
-const lerp = THREE.MathUtils.lerp;
-
-// One walking or running cycle. The planted foot travels back exactly as fast as the body goes forward.
-export function gait(speed) {
-  const rate = Math.min(1.75, 0.62 + 0.1 * speed);
-  const plant = speed < 0.05 ? 0.62 : Math.min(0.62, (1.3 * rate) / speed);
-  return { rate, plant, stride: (speed * plant) / rate };
-}
-
-export function footAt(phase, speed) {
-  const { plant, stride } = gait(speed);
-  const p = phase - Math.floor(phase);
-  if (p < plant) {
-    const t = p / plant;
-    return { z: stride * (0.5 - t), y: Math.max(0, t - 0.65) * 0.4 * Math.min(1, speed / 3), tilt: Math.max(0, t - 0.6) * 1.5 * Math.min(1, speed / 3), planted: true };
-  }
-  const t = (p - plant) / (1 - plant);
-  const ease = t * t * (3 - 2 * t);
-  const lift = Math.sin(Math.PI * Math.min(1, t * 1.05)) * (0.12 + speed * 0.045);
-  return { z: stride * (ease - 0.5), y: lift + (1 - t) * 0.14 * Math.min(1, speed / 3), tilt: lerp(0.6, -0.25, Math.min(1, t * 1.4)) * Math.min(1, speed / 3), planted: false };
-}
+const EVEN = { y: 0, x: 0, roll: 0, yaw: 0 };
 
 export function makePerson(model, { bag } = {}) {
   const g = new THREE.Group();
@@ -123,77 +107,118 @@ export function makePerson(model, { bag } = {}) {
   const feel = { smile: 0.35, nervous: 0, annoyed: 0 };
   let gesture = 0;
   let riding = 0;
-  let clock = Math.random() * 10;
+  let clock = Math.random() * 100;
+  let rush = 0; // leaning into a start or a stop
+  let bank = 0; // leaning into a turn
+  let gaze = 0;
+  let flying = 0;
+  let squat = 0;
 
-  function pose(dt, { speed = 0, sit = null, steer = 0 } = {}) {
+  // speed in units per second, turn in radians per second, look is where to look, seen from the body.
+  // air is 1 while jumping, landing goes from 1 to 0 after it.
+  function pose(dt, { speed = 0, turn = 0, look = null, air = 0, landing = 0, sit = null, steer = 0 } = {}) {
     clock += dt;
-    speedNow += (speed - speedNow) * Math.min(1, dt * 9);
-    if (speedNow < 0.02) speedNow = 0;
+    const ease = (rate) => 1 - Math.exp(-dt * rate);
+    if (speedNow === 0 && speed > 0.1) phase = Math.random() < 0.5 ? 0.62 : 0.12; // the first step starts by lifting a foot
+    const change = (speed - speedNow) * ease(8);
+    speedNow += change;
+    if (speedNow < 0.03 && speed < 0.03) speedNow = 0;
     const v = sit ? 0 : speedNow;
-    phase += gait(v).rate * dt * (v > 0 ? 1 : 0);
-    const moving = clamp(v / 1.2, 0, 1);
-    const run = clamp((v - 3) / 6, 0, 1);
+    const g = gait(v);
+    const { run } = g;
+    phase += g.rate * dt * (v > 0 ? 1 - flying * 0.7 : 0);
+    const moving = smooth(0, 1.4, v);
+    rush += (clamp((change / Math.max(dt, 0.001)) * 0.008, -0.1, 0.12) - rush) * ease(7);
+    bank += (clamp(turn * v * 0.011, -0.2, 0.2) - bank) * ease(6);
+    flying += (air - flying) * ease(14);
+    squat += (landing - squat) * ease(20);
     talking = Math.max(0, talking - dt);
-    gesture += ((talking > 0 ? 1 : 0) - gesture) * Math.min(1, dt * 4);
-    riding += ((sit ? 1 : 0) - riding) * Math.min(1, dt * 7);
+    gesture += ((talking > 0 ? 1 : 0) - gesture) * ease(4);
+    riding += ((sit ? 1 : 0) - riding) * ease(7);
+    gaze += (clamp(look ?? 0, -1.15, 1.15) - gaze) * ease(4);
     for (const k of Object.keys(feel)) {
       const wanted = k === 'smile' ? (mood === 'friendly' ? 0.35 + gesture * 0.2 : 0) : k === mood ? 1 : 0;
-      feel[k] += (wanted - feel[k]) * Math.min(1, dt * 3);
+      feel[k] += (wanted - feel[k]) * ease(3);
     }
 
-    const swing = Math.sin(phase * Math.PI * 2);
-    const breath = Math.sin(clock * 1.7) * 0.012;
-    const sway = Math.sin(clock * 0.6) * (1 - moving) * (1 - riding);
+    const beat = phase * Math.PI * 2;
+    const step = v > 0 ? hipsAt(phase, v) : EVEN;
+    const still = (1 - moving) * (1 - riding);
+    // Standing people rest on one leg and change over now and then.
+    const rest = Math.tanh(3 * Math.sin(clock * 0.31)) * still;
+    const breath = Math.sin(clock * 1.6) * 0.014;
     const worry = feel.nervous;
     const cross = feel.annoyed;
 
+    const lean = mix(0.035 * moving, 0.17, run) + rush + 0.1 * riding + worry * 0.05 + squat * 0.25;
+    const roll = step.roll + rest * 0.05 - bank;
+    const twist = step.yaw * (1 - riding);
+    euler('Root', 0);
+    euler('pelvis', lean * 0.5 + 0.02 * Math.cos(beat * 2) * moving, twist, roll);
+    euler('spine_01', lean * 0.8 + breath * 0.5, twist * 0.5, roll * 0.4 - bank * 0.4);
+    euler('spine_02', lean + breath, -twist * 0.25, -rest * 0.02 - step.roll * 0.15 - bank);
+    euler('spine_03', lean + breath * 1.6 + worry * 0.08, -twist * 0.8 + gaze * 0.12, -rest * 0.03 - step.roll * 0.25 - bank);
+    euler('neck_01', lean * 0.55 + worry * 0.1, gaze * 0.4, -bank * 0.5);
+    const nod = gesture * (Math.sin(clock * 5.1) * 0.04 + Math.sin(clock * 2.9) * 0.03) + 0.018 * Math.cos(beat * 2 - 0.6) * moving;
+    const shifty = worry * Math.sin(clock * 1.9) * 0.28;
+    const idle = Math.sin(clock * 0.43) * Math.sin(clock * 0.17 + 1) * 0.3 * still * (1 - gesture) * (look === null ? 1 : 0.15);
+    euler('head', 0.02 + nod + worry * 0.14 - cross * 0.06, gaze + shifty + idle + steer * 0.2, gesture * Math.sin(clock * 2.3) * 0.05 + cross * 0.08 - bank * 0.3);
+    for (const [s, side] of [['l', 1], ['r', -1]]) setTurn(`clavicle_${s}`, tmp.setFromAxisAngle(Z, side * (breath * 0.9 + flying * 0.12)).premultiply(turned.spine_03));
+
+    // The feet come first, then the hips sink as far as the legs on the ground need.
+    const feet = [['l', 0, 1], ['r', 0.5, -1]].map(([s, half, side]) => {
+      const f = v > 0 ? footAt(phase + half, v) : { z: 0, y: sole, tilt: 0, toes: 0, planted: true };
+      const free = Math.max(0, -side * rest); // the leg that carries no weight stands a little forward
+      const wide = mix(mix(0.2, 0.12, moving), 0.075, run) + free * 0.03;
+      const target = V(side * wide, f.y, at[`foot_${s}`].z + f.z + free * 0.07);
+      target.y += flying * (side > 0 ? 0.42 : 0.2);
+      target.z += flying * (side > 0 ? 0.22 : -0.16);
+      if (sit) target.lerp(V(side * sit.feet[0], sit.feet[1], sit.feet[2]), riding);
+      return { s, side, f, target };
+    });
     const hips = at.pelvis.clone();
-    hips.y += -leg * (0.03 * moving + 0.055 * run) + Math.cos(phase * Math.PI * 4) * -0.035 * moving * (1 - run * 2) - 0.012;
-    hips.x += sway * 0.035;
+    hips.x += step.x + rest * 0.06;
+    hips.z += lean * 0.12 - rush * 0.5 - squat * 0.12;
+    hips.y += step.y - 0.018 - Math.abs(rest) * 0.014 - squat * 0.3;
+    for (const { s, f, target } of feet) {
+      if (!f.planted || flying > 0.3) continue;
+      const joint = place(`thigh_${s}`, 'pelvis', hips);
+      const flat = Math.hypot(joint.x - target.x, joint.z - target.z);
+      const over = joint.y - target.y - Math.sqrt(Math.max(0.2, (leg * 0.992) ** 2 - flat * flat));
+      // A soft limit, so the hips glide over the leg.
+      hips.y -= over > 0.06 ? over : over > -0.06 ? (over + 0.06) ** 2 / 0.24 : 0;
+    }
     if (sit) hips.lerp(V(0, sit.hips[0], sit.hips[1]), riding);
     bones.pelvis.position.copy(hips).sub(at.Root);
-    euler('Root', 0);
-    const lean = 0.03 * moving + 0.2 * run + 0.1 * riding + worry * 0.05;
-    euler('pelvis', lean * 0.5, swing * 0.12 * moving, sway * 0.02);
-    euler('spine_01', lean * 0.8 + breath, swing * 0.03 * moving, -sway * 0.015);
-    euler('spine_02', lean + breath, -swing * 0.08 * moving);
-    euler('spine_03', lean + breath * 2 + worry * 0.08, -swing * 0.16 * moving);
-    euler('neck_01', lean * 0.6 + worry * 0.1, 0);
-    const nod = gesture * Math.sin(clock * 5.1) * 0.05;
-    const shifty = worry * Math.sin(clock * 1.9) * 0.28;
-    euler('head', 0.02 + nod + worry * 0.14 - cross * 0.06, shifty + Math.sin(clock * 0.43) * 0.12 * (1 - moving) * (1 - gesture) + steer * 0.2, gesture * Math.sin(clock * 2.3) * 0.05 + cross * 0.08);
-    for (const s of ['l', 'r']) setTurn(`clavicle_${s}`, turned.spine_03);
 
-    // Legs.
-    for (const [s, half, side] of [['l', 0, 1], ['r', 0.5, -1]]) {
+    for (const { s, side, f, target } of feet) {
       const hip = place(`thigh_${s}`, 'pelvis', hips);
-      const foot = footAt(phase + half, v);
-      const rest = at[`foot_${s}`];
-      const target = V(lerp(rest.x * 0.62, rest.x * 0.3, run), sole + foot.y * moving, rest.z + foot.z);
-      if (v === 0) target.z += side * 0.05;
-      if (sit) target.lerp(V(side * sit.feet[0], sit.feet[1], sit.feet[2]), riding);
-      reach(`thigh_${s}`, `calf_${s}`, `foot_${s}`, hip, target, V(side * (0.12 + riding * 0.25), 0, 1));
-      const tilt = foot.tilt * moving * (1 - riding);
-      setTurn(`foot_${s}`, new THREE.Quaternion().setFromAxisAngle(X, tilt).multiply(new THREE.Quaternion().setFromAxisAngle(Y, side * 0.08)));
-      setTurn(`ball_${s}`, new THREE.Quaternion().setFromAxisAngle(X, foot.planted ? 0 : tilt * 0.6));
+      const out = side * mix(mix(0.2, 0.1, moving), 0.03, run) * (1 - riding);
+      reach(`thigh_${s}`, `calf_${s}`, `foot_${s}`, hip, target, V(out + side * riding * 0.3, 0, 1));
+      const tilt = (f.tilt + flying * 0.55) * (1 - riding);
+      setTurn(`foot_${s}`, tmp.setFromAxisAngle(Y, out).multiply(q2.setFromAxisAngle(X, tilt)));
+      // The toes stay flat on the ground while the heel comes up.
+      setTurn(`ball_${s}`, tmp.setFromAxisAngle(Y, out).multiply(q2.setFromAxisAngle(X, f.planted ? Math.min(0, tilt) : f.toes * (1 - riding))));
     }
 
-    // Arms.
+    // Arms swing against the legs, and the forearm follows a little later.
     const chest = place('spine_03', 'spine_02', place('spine_02', 'spine_01', place('spine_01', 'pelvis', hips)));
+    const reachOut = Math.min(1, v / 2.1);
     for (const [s, side] of [['l', 1], ['r', -1]]) {
       const shoulder = place(`upperarm_${s}`, `clavicle_${s}`, place(`clavicle_${s}`, 'spine_03', chest));
-      const forward = -side * swing * lerp(0.32, 0.75, run) * moving;
-      const bend = lerp(0.14 + 0.16 * moving, 1.55, run) + Math.max(0, forward) * 0.3;
-      const drop = V(side * (0.13 + 0.05 * run), -Math.cos(forward), Math.sin(forward)).normalize();
-      const fore = V(side * 0.04 - side * run * 0.25, -Math.cos(forward + bend), Math.sin(forward + bend)).normalize();
+      const forward = -side * Math.cos(beat - 0.15) * mix(0.2 + 0.055 * Math.min(v, 4), 0.68, run) * reachOut - mix(0.05, 0.16, run) * moving + lean * 0.4 + Math.sin(clock * 0.9 + side) * 0.012 * still;
+      const late = -side * Math.cos(beat - 0.75);
+      const bend = mix(0.17 + 0.12 * moving + 0.17 * late * reachOut, 1.5 + 0.28 * late, run) + flying * 0.5;
+      const drop = V(side * (0.14 + 0.05 * run + flying * 0.45), -Math.cos(forward), Math.sin(forward)).normalize();
+      const fore = V(side * (0.05 - 0.05 * moving) - side * run * (0.22 + 0.16 * late), -Math.cos(forward + bend), Math.sin(forward + bend)).normalize();
       if (sit) {
         const grip = V(side * sit.hands[0], sit.hands[1], sit.hands[2] - side * steer * 0.12);
         reach(`upperarm_${s}`, `lowerarm_${s}`, `hand_${s}`, shoulder, grip, V(side * 0.7, -0.8, -0.2));
       } else {
         // Talking hands, fidgeting hands, and hands on hips.
-        const wave = gesture * (0.75 + 0.35 * Math.sin(clock * 3.1 + side)) * (side > 0 ? 0.75 : 1);
+        const wave = gesture * (0.62 + 0.38 * Math.sin(clock * 1.9 + side * 1.3)) * (side > 0 ? 0.6 : 1) * (1 - moving * 0.6);
         drop.lerp(V(side * 0.2, -0.93, 0.25), wave * 0.8).normalize();
-        fore.lerp(V(side * 0.12 + 0.12 * Math.sin(clock * 2.7 + side * 2), -0.1 + 0.3 * Math.sin(clock * 3.7 + side), 0.95), Math.min(1, wave)).normalize();
+        fore.lerp(V(side * 0.16 + 0.14 * Math.sin(clock * 2.3 + side * 2), -0.12 + 0.24 * Math.sin(clock * 3.1 + side), 0.95), Math.min(1, wave)).normalize();
         const hold = worry * (1 - gesture * 0.6) * (1 - moving);
         drop.lerp(V(side * 0.12, -0.96, 0.2), hold).normalize();
         fore.lerp(V(-side * 0.72, -0.12 + Math.sin(clock * 6) * 0.02, 0.68), hold).normalize();
@@ -203,9 +228,10 @@ export function makePerson(model, { bag } = {}) {
         aim(`upperarm_${s}`, `lowerarm_${s}`, drop);
         aim(`lowerarm_${s}`, `hand_${s}`, fore);
       }
-      setTurn(`hand_${s}`, turned[`lowerarm_${s}`]);
+      // The wrist is loose and trails behind the arm.
+      setTurn(`hand_${s}`, tmp.setFromAxisAngle(X, (side * Math.sin(beat - 0.9) * 0.14 * reachOut * (1 - run) + gesture * Math.sin(clock * 3.1 + side) * 0.2) * (1 - riding)).multiply(turned[`lowerarm_${s}`]));
     }
-    curl(riding * 0.95 + (1 - riding) * lerp(0.22, 0.75, run) + worry * 0.35);
+    curl(riding * 0.95 + (1 - riding) * mix(0.26, 0.75, run) + worry * 0.35 - gesture * 0.12);
 
     const blinkAt = clock % 3.7;
     const values = {
@@ -219,5 +245,5 @@ export function makePerson(model, { bag } = {}) {
   }
 
   pose(0.016);
-  return { g, bones, pose, say(seconds) { talking = seconds; }, setMood(value) { mood = value; }, skipTo(value) { speedNow = value; } };
+  return { g, bones, pose, stride: () => phase, say(seconds) { talking = seconds; }, setMood(value) { mood = value; }, skipTo(value) { speedNow = value; } };
 }

@@ -5,6 +5,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { POLES, HOME, toWorld } from './layout.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -13,7 +14,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
-const TEXTURES = ['asphalt', 'pavers', 'plaster', 'sand', 'shutter', 'bark', 'concrete'];
+const TEXTURES = ['asphalt', 'pavers', 'plaster', 'shutter', 'bark', 'concrete'];
 const MODELS = ['player', 'aunty', 'exterior_aircon_unit', 'utility_box_01', 'potted_plant_04', 'plastic_crate_01', 'cardboard_box_01', 'plastic_monobloc_chair_01'];
 
 // Resolves with whatever arrived. A missing file leaves a gap, never a broken game.
@@ -203,8 +204,33 @@ export function makeEffects(renderer, scene, camera) {
   // Only light sources are brighter than the threshold, so walls and skin never glow.
   const bloom = new UnrealBloomPass(new THREE.Vector2(size.x / 2, size.y / 2), 0.3, 0.55, 1.6);
   composer.addPass(bloom);
-  composer.addPass(new OutputPass());
-  return { composer, shade, bloom };
+  // A light film look: a little contrast and colour, and darker corners.
+  const output = new OutputPass();
+  output.material.fragmentShader = output.material.fragmentShader.replace(/\}\s*$/, `
+      vec3 film = gl_FragColor.rgb;
+      film = mix(film, film * film * (3.0 - 2.0 * film), 0.22);
+      film = mix(vec3(dot(film, vec3(0.2126, 0.7152, 0.0722))), film, 1.1);
+      vec2 corner = vUv - 0.5;
+      gl_FragColor.rgb = film * (1.0 - smoothstep(0.18, 0.62, dot(corner, corner)) * 0.42);
+    }`);
+  composer.addPass(output);
+  // Only the first picture needs smooth edges. The pass after it works on finished pixels.
+  composer.renderTarget1.samples = 0;
+  return {
+    composer, shade, bloom,
+    set({ samples, shade: soft, bloom: shine }) {
+      shade.enabled = soft;
+      bloom.enabled = shine;
+      if (composer.renderTarget2.samples === samples) return;
+      composer.renderTarget2.samples = samples;
+      composer.renderTarget2.dispose();
+    },
+    render() {
+      composer.readBuffer = composer.renderTarget2;
+      composer.writeBuffer = composer.renderTarget1;
+      composer.render();
+    },
+  };
 }
 
 /* ---------- Materials ---------- */
@@ -216,7 +242,7 @@ const NOISE = `
   float cloudy(vec2 p) { return soft(p) * 0.55 + soft(p * 2.7 + 3.1) * 0.3 + soft(p * 6.1 + 9.2) * 0.15; }`;
 
 // Adds world-space wear to a material. color runs after the colour map, rough after the roughness map.
-function worn(material, { uniforms = {}, color = '', rough = '', normal = '', glow = '', light = '' }) {
+export function worn(material, { uniforms = {}, color = '', rough = '', normal = '', glow = '', light = '' }) {
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
     const names = Object.keys(uniforms).map((k) => `uniform float ${k};`).join('');
@@ -268,55 +294,24 @@ export function makeMaterials(assets) {
       float fix_ = step(0.84, hash2(cell)) * step(0.12, inside.x) * step(inside.x, 0.62) * step(0.1, inside.y) * step(inside.y, 0.8);
       diffuseColor.rgb *= 1.0 - fix_ * 0.4;
       float puddle = smoothstep(0.56, 0.7, cloudy(vPlace.xz * vec2(0.23, 0.5) + 17.0));
-      diffuseColor.rgb *= 1.0 - puddle * 0.45;
-      // Worn paint: a broken centre line and faint edge lines on the long roads.
-      float lane = abs(mod(vPlace.z + 9.0, 18.0) - 9.0);
-      float onRoad = step(-20.5, vPlace.z) * step(vPlace.z, 38.7);
-      float crossing = min(abs(mod(vPlace.x + 8.0, 16.0) - 8.0) + step(40.0, abs(vPlace.x)) * 9.0, 9.0);
-      float paint = (step(lane, 0.09) * step(fract(vPlace.x / 4.0), 0.45) + step(abs(lane - 2.72), 0.055)) * onRoad * step(2.0, crossing);
-      paint *= smoothstep(0.34, 0.6, cloudy(vPlace.xz * 2.4) + 0.1);
-      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.72, 0.69, 0.6), paint * 0.85);`,
+      diffuseColor.rgb *= 1.0 - puddle * 0.45;`,
     rough: 'roughnessFactor = mix(mix(0.42, 0.85, patchy) * roughnessFactor * 1.15, 0.12, puddle);',
     normal: 'normal = normalize(mix(normal, nonPerturbedNormal, puddle * 0.92));',
     // Lamp reflections stay below the bloom threshold.
     light: 'reflectedLight.directSpecular = min(reflectedLight.directSpecular, vec3(0.8, 0.7, 0.55));',
   });
-  const path = worn(scan('pavers', 3.4, { color: 0xd8cfc6 }), {
-    color: `float dirt = cloudy(vPlace.xz * 0.4); diffuseColor.rgb *= mix(0.55, 1.05, dirt);
+  const path = worn(scan('pavers', 3.4, { color: 0xcfd0cc }), {
+    color: `float dirt = cloudy(vPlace.xz * 0.4); diffuseColor.rgb *= mix(0.72, 0.98, dirt);
       diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.25, 0.2, 0.16), smoothstep(0.55, 0.85, cloudy(vPlace.xz * 1.3 + 5.0)) * 0.5);`,
   });
   const kerb = worn(scan('concrete', 3.4, { color: 0xffffff }), {
-    color: `float stripe = step(0.5, fract(vPlace.x / 3.0));
+    // Along the road, the stripes follow the picture of the concrete.
+    color: `float stripe = step(0.5, fract(vMapUv.y * 3.4 / 3.0));
       vec3 coat = mix(vec3(0.045), vec3(0.72, 0.5, 0.08), stripe);
       diffuseColor.rgb = mix(coat, diffuseColor.rgb * 1.5, smoothstep(0.5, 0.75, cloudy(vPlace.xz * 2.0 + vPlace.y * 3.0)));`,
   });
-  const sand = worn(scan('sand', 9, { color: 0xffe6c4, normalScale: new THREE.Vector2(1.3, 1.3) }), {
-    uniforms: { clock },
-    color: `float wet = smoothstep(51.2, 53.2, vPlace.z + cloudy(vPlace.xz * 0.2) * 1.4 + sin(clock * 0.7) * 0.35);
-      diffuseColor.rgb = diffuseColor.rgb * mix(1.55, 0.6, wet) * mix(0.85, 1.1, cloudy(vPlace.xz * 0.15));`,
-    rough: 'roughnessFactor = mix(roughnessFactor, 0.16, wet);',
-    // Wind ripples run along the beach.
-    normal: 'normal = normalize(normal + viewMatrix[2].xyz * cos((vPlace.z + cloudy(vPlace.xz * 0.5) * 1.6) * 9.0) * 0.16 * (1.0 - wet));',
-  });
-  const water = worn(new THREE.MeshStandardMaterial({ color: 0x2a6f78, roughness: 0.12, metalness: 0.05, transparent: true }), {
-    uniforms: { clock },
-    color: `
-      float off = vPlace.z - 53.2;
-      float edge = off - sin(clock * 0.7) * 0.9 - soft(vec2(vPlace.x * 0.22, clock * 0.15)) * 1.9;
-      float broken = cloudy(vPlace.xz * vec2(0.9, 1.6) + vec2(clock * 0.1, -clock * 0.22));
-      float foam = smoothstep(0.7, 0.0, abs(edge - 0.35)) * smoothstep(0.28, 0.5, broken + 0.12);
-      float roll = fract(off * 0.095 + clock * 0.055 + soft(vec2(vPlace.x * 0.06, 2.0)) * 0.5);
-      foam += smoothstep(0.86, 0.97, roll) * smoothstep(0.42, 0.62, broken) * smoothstep(26.0, 4.0, off) * step(1.0, edge) * 0.9;
-      diffuseColor.rgb = mix(vec3(0.16, 0.33, 0.31), vec3(0.018, 0.085, 0.12), smoothstep(0.0, 26.0, off));
-      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.85), clamp(foam, 0.0, 1.0));
-      diffuseColor.a = smoothstep(-0.05, 0.5, edge) * mix(0.72, 1.0, smoothstep(0.0, 7.0, off));`,
-    rough: 'roughnessFactor = mix(roughnessFactor, 0.8, clamp(foam, 0.0, 1.0));',
-    normal: `
-      vec2 w = vPlace.xz; float far = 1.0 / (1.0 + length(vViewPosition) * 0.03);
-      vec2 slope = vec2(cos(w.x * 0.9 + w.y * 0.5 + clock * 1.1) * 0.5 + cos(w.x * 2.3 - w.y * 1.7 - clock * 1.9) * 0.35, cos(w.y * 1.1 + clock * 1.3 + w.x * 0.15) + cos(w.y * 2.9 - w.x * 1.1 + clock * 2.2) * 0.5);
-      slope += (vec2(soft(w * 3.0 + clock), soft(w * 3.0 - clock + 7.0)) - 0.5) * 2.2;
-      normal = normalize((viewMatrix * vec4(normalize(vec3(slope.x * 0.09 * far, 1.0, slope.y * 0.09 * far)), 0.0)).xyz);`,
-  });
+  // Road paint, worn through in places.
+  const line = worn(plain(0xc9c2ae, 0.7, 0, { roughness: 0.7 }), { color: 'if (cloudy(vPlace.xz * 2.4) < 0.36) discard; diffuseColor.rgb *= mix(0.7, 1.05, cloudy(vPlace.xz * 5.0));' });
 
   // Window glass: dark by day, some rooms lit after sunset.
   const glass = worn(plain(0x10161c, 0.06, 0.0, { emissive: 0xffffff }), {
@@ -327,7 +322,7 @@ export function makeMaterials(assets) {
   });
 
   return {
-    night, clock, road, path, kerb, sand, water, glass, wall, plain, scan, worn,
+    night, clock, road, path, kerb, line, glass, wall, plain, scan, worn,
     concrete: worn(scan('concrete', 3.4, { color: 0xffffff }), { color: `diffuseColor.rgb = pow(diffuseColor.rgb, vec3(0.72)) * mix(0.8, 1.2, cloudy(vPlace.xz * 0.5 + vPlace.y));` }),
     shutter: scan('shutter', 3.4, { metalness: 0.45 }),
     bark: scan('bark', 2.2),
@@ -390,7 +385,7 @@ export class Kit {
 
   tube(material, points, r, sides = 6) { return this.geo(material, new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points.map((p) => V(...p))), points.length * 7, r, sides)); }
 
-  round(material, w, h, d, r, x, y, z, rx, ry, rz) { return this.geo(material, new RoundedBoxGeometry(w, h, d, 3, r), x, y, z, rx, ry, rz); }
+  round(material, w, h, d, r, x, y, z, rx, ry, rz, steps = 3) { return this.geo(material, new RoundedBoxGeometry(w, h, d, steps, r), x, y, z, rx, ry, rz); }
 
   build(parent) {
     // Plain colours move into the vertices, so dozens of paints share a few draws.
@@ -416,7 +411,7 @@ export class Kit {
   }
 }
 
-function drawn(width, height, paint) {
+export function drawn(width, height, paint) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -427,7 +422,7 @@ function drawn(width, height, paint) {
   return texture;
 }
 
-function grime(c, w, h, amount) {
+export function grime(c, w, h, amount) {
   for (let i = 0; i < 260; i++) {
     c.fillStyle = `rgba(${i % 3 ? '30,22,14' : '230,220,200'},${Math.random() * amount})`;
     c.fillRect(Math.random() * w, Math.random() * h, 1 + Math.random() * 3, 2 + Math.random() * h * 0.25);
@@ -502,7 +497,7 @@ export function makePalms(scene, M, spots) {
 
 /* ---------- Street details near the start ---------- */
 
-function put(parent, assets, name, scale, x, y, z, turn = 0) {
+export function put(parent, assets, name, scale, x, y, z, turn = 0) {
   const source = assets.model[name];
   if (!source) return;
   const m = source.clone();
@@ -512,14 +507,14 @@ function put(parent, assets, name, scale, x, y, z, turn = 0) {
   m.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
   parent.add(m);
 }
-const METRE = 1.69;
+export const METRE = 1.69;
 
 const BRANDS = [
   ['सूरज', 'SURAJ ATTA', '#c4291c', '#f7c62f'], ['', 'CHAI SAATHI', '#0f6b3a', '#ffe08a'], ['', 'NAMKEEN GHAR', '#e0780f', '#fff3d0'], ['', 'NEELI SOAP', '#1550a0', '#ffffff'],
   ['', 'MASALA MELA', '#8f1238', '#ffc24a'], ['', 'KURKURI BITES', '#d6b10e', '#7a1010'], ['', 'DOODH DAILY', '#e9eef2', '#1c5fa8'], ['', 'GUD BISCUIT', '#6b2f86', '#ffd9f0'],
 ];
 let packetPicture;
-function packets() {
+export function packets() {
   packetPicture ??= drawn(1024, 512, (c, w, h) => {
     BRANDS.forEach(([hindi, name, back, front], i) => {
       const x = (i % 4) * 256;
@@ -553,13 +548,13 @@ function packets() {
   });
   return packetPicture;
 }
-function brandUV(g, i) {
+export function brandUV(g, i) {
   const { uv } = g.attributes;
   for (let k = 0; k < uv.count; k++) uv.setXY(k, ((i % 4) + uv.getX(k)) / 4, (1 - Math.floor(i / 4) % 2 + uv.getY(k)) / 2);
   return g;
 }
 
-function facade(k, M, { wall, trim, width, z, base, floors, tall, seed, laundry }) {
+export function facade(k, M, { wall, trim, width, z, base, floors, tall, seed, laundry }) {
   for (let f = 0; f < floors; f++) {
     const y = base + f * tall;
     k.box(trim, width + 0.2, 0.22, 0.3, 0, y + 0.02, z + 0.06);
@@ -602,7 +597,7 @@ function facade(k, M, { wall, trim, width, z, base, floors, tall, seed, laundry 
   }
 }
 
-function rooftop(k, M, { width, depth, y, z, trim }) {
+export function rooftop(k, M, { width, depth, y, z, trim }) {
   k.box(trim, width + 0.3, 0.3, depth + 0.3, 0, y, z);
   for (const s of [-1, 1]) {
     k.box(trim, width, 1.1, 0.2, 0, y + 0.6, z + s * (depth / 2 - 0.05));
@@ -802,6 +797,7 @@ export function buildKirana(M, assets, name) {
   for (let i = 0; i < 13; i++) {
     const x = -3.3 + i * 0.55;
     if (i % 5 === 4) continue;
+    if (Math.abs(x - 1.05) < 0.95) continue; // the shopkeeper's face stays free
     for (let n = 0; n < 4 + (i % 3); n++) k.geo(goods, brandUV(new THREE.BoxGeometry(0.25, 0.22, 0.02), (i * 3) % 8), x + Math.sin(i + n) * 0.012, 3.42 - n * 0.23, front + 0.03, 0, Math.sin(i * 2) * 0.35, 0);
   }
 
@@ -871,38 +867,52 @@ export function buildKirana(M, assets, name) {
   return { g, sign };
 }
 
-// Things around the two buildings: wires, poles, drain covers, posters, leaves.
-export function dressStreet(M, assets) {
+// Things in the street: poles with their wires, and drains, posters and leaves around the player's house.
+export function dressStreet(M) {
   const g = new THREE.Group();
   const k = new Kit();
-  for (const x of [-15, -2.35, 14.6]) {
-    k.cyl(M.concrete, 0.13, 0.2, 10.5, x, 5.25, 32.1, 0, 0, 0, 12);
+  const top = (p, side, y) => { const [x, z] = toWorld(p, 0, side); return [x, y, z]; };
+  POLES.forEach((p, i) => {
+    k.place.makeRotationY(p.turn).setPosition(p.x, 0, p.z);
+    k.cyl(M.concrete, 0.13, 0.2, 10.5, 0, 5.25, 0, 0, 0, 0, 12);
     for (const y of [9.6, 9]) {
-      k.box(M.iron, 1.7, 0.09, 0.09, x, y, 32.1);
-      for (const s of [-0.7, 0, 0.7]) k.cyl(M.white, 0.04, 0.06, 0.16, x + s, y + 0.11, 32.1, 0, 0, 0, 8);
+      k.box(M.iron, 0.09, 0.09, 1.7, 0, y, 0);
+      for (const s of [-0.7, 0, 0.7]) k.cyl(M.white, 0.04, 0.06, 0.16, 0, y + 0.11, s, 0, 0, 0, 8);
     }
+    if (i % 3 === 0) {
+      k.geo(M.black, new THREE.TorusGeometry(0.33, 0.045, 6, 22), 0, 7.6, 0.22);
+      k.geo(M.black, new THREE.TorusGeometry(0.29, 0.03, 6, 22), 0.03, 7.62, 0.28, 0.1);
+    }
+    k.place.identity();
+    // Wires sag to the next pole of the same road.
+    const n = POLES[i + 1];
+    if (!n || n.road !== p.road || Math.hypot(n.x - p.x, n.z - p.z) > 34) return;
+    const wire = (side, a, low, b, r) => {
+      const [from, to] = [top(p, side, a), top(n, side, b)];
+      k.tube(M.black, [from, [(from[0] + to[0]) / 2, low, (from[2] + to[2]) / 2], to], r, 4);
+    };
+    for (const s of [-0.7, 0, 0.7]) wire(s, 9.75, 9.05 - s * 0.2, 9.75, 0.018);
+    wire(0.05, 8.1, 7.1, 8.2, 0.035);
+    wire(-0.05, 8, 6.75, 8, 0.022);
+  });
+  // Two wires come down to the player's house.
+  const near = POLES.reduce((a, b) => (Math.hypot(b.x - HOME.x, b.z - HOME.z) < Math.hypot(a.x - HOME.x, a.z - HOME.z) ? b : a));
+  for (const [dx, y] of [[-3.2, 9.6], [3.4, 8.2]]) {
+    const [x, z] = toWorld(HOME, dx, 1.8);
+    k.tube(M.black, [[near.x, 8.8, near.z], [(near.x + x) / 2, Math.min(8, y) - 0.7, (near.z + z) / 2], [x, y, z]], 0.02, 4);
   }
-  const spans = [[-15, -2.35], [-2.35, 14.6]];
-  for (const [a, b] of spans) {
-    for (const s of [-0.7, 0, 0.7]) k.tube(M.black, [[a + s, 9.75, 32.1], [(a + b) / 2, 9.05 - s * 0.2, 32.1], [b + s, 9.75, 32.1]], 0.018, 4);
-    k.tube(M.black, [[a, 8.1, 32.1], [(a + b) / 2, 7.1, 32.15], [b, 8.2, 32.1]], 0.035, 5);
-    k.tube(M.black, [[a, 8.0, 32.1], [(a + b) / 2, 6.75, 32.05], [b, 8.0, 32.1]], 0.022, 4);
-  }
-  k.tube(M.black, [[-2.35, 8.8, 32.1], [-2.7, 7.9, 30.5], [-3.2, 9.6, 28.95]], 0.02, 4);
-  k.tube(M.black, [[-2.35, 8.8, 32.1], [0.4, 7.4, 30.4], [3.4, 8.2, 28.6]], 0.02, 4);
-  k.geo(M.black, new THREE.TorusGeometry(0.33, 0.045, 6, 22), -2.35, 7.6, 32.32);
-  k.geo(M.black, new THREE.TorusGeometry(0.29, 0.03, 6, 22), -2.32, 7.62, 32.38, 0.1);
 
-  // Drain covers and a manhole.
+  // From here on everything is seen from the house.
+  k.place.makeRotationY(HOME.turn).setPosition(HOME.x, 0, HOME.z);
   for (const x of [-11, -4.2, 4.6, 11.2]) {
-    k.box(M.black, 1.5, 0.012, 0.55, x, 0.012, 32.45);
-    for (let i = 0; i < 9; i++) k.box(M.steel, 0.07, 0.03, 0.55, x - 0.64 + i * 0.16, 0.016, 32.45);
+    k.box(M.black, 1.5, 0.012, 0.55, x, 0.012, 7.2);
+    for (let i = 0; i < 9; i++) k.box(M.steel, 0.07, 0.03, 0.55, x - 0.64 + i * 0.16, 0.016, 7.2);
   }
-  k.cyl(M.iron, 0.62, 0.62, 0.02, 4.7, 0.05, 35.1, 0, 0, 0, 28);
-  k.geo(M.concrete, new THREE.RingGeometry(0.6, 0.76, 28), 4.7, 0.056, 35.1, -Math.PI / 2);
-  for (let i = 0; i < 5; i++) k.box(M.black, 0.9, 0.012, 0.05, 4.7, 0.062, 34.8 + i * 0.15);
+  k.cyl(M.iron, 0.62, 0.62, 0.02, 4.7, 0.055, 10, 0, 0, 0, 28);
+  k.geo(M.concrete, new THREE.RingGeometry(0.6, 0.76, 28), 4.7, 0.062, 10, -Math.PI / 2);
+  for (let i = 0; i < 5; i++) k.box(M.black, 0.9, 0.012, 0.05, 4.7, 0.068, 9.7 + i * 0.15);
 
-  // Invented posters on the pole and the side wall.
+  // Invented posters on the side wall.
   const poster = (lines, back, ink) => new THREE.MeshStandardMaterial({
     roughness: 0.9,
     map: drawn(256, 340, (c, w, h) => {
@@ -914,10 +924,9 @@ export function dressStreet(M, assets) {
       grime(c, w, h, 0.22);
     }),
   });
-  k.geo(poster(['ROOM', 'TO LET', 'No brokers', 'Ask Aunty'], '#e8dfae', '#8c1c14'), new THREE.PlaneGeometry(0.62, 0.82), -2.62, 2.2, 28.95);
-  k.geo(poster(['TUITION', 'Maths, Science', 'Class 6 to 12', 'Lane 4'], '#b9d6e6', '#17305e'), new THREE.PlaneGeometry(0.62, 0.82), -6.35, 2.5, 28.95);
-  k.geo(poster(['MELA', 'Beach ground', 'Sunday 5 pm', 'All welcome'], '#e39a3c', '#51104a'), new THREE.PlaneGeometry(0.62, 0.82), -6.38, 1.62, 28.95);
-  k.build(g);
+  k.geo(poster(['ROOM', 'TO LET', 'No brokers', 'Ask Aunty'], '#e8dfae', '#8c1c14'), new THREE.PlaneGeometry(0.62, 0.82), -2.62, 2.2, 1.95);
+  k.geo(poster(['TUITION', 'Maths, Science', 'Class 6 to 12', 'Lane 4'], '#b9d6e6', '#17305e'), new THREE.PlaneGeometry(0.62, 0.82), -6.35, 2.5, 1.95);
+  k.geo(poster(['GARBA', 'Bapod ground', 'Sunday 9 pm', 'All welcome'], '#e39a3c', '#51104a'), new THREE.PlaneGeometry(0.62, 0.82), -6.38, 1.62, 1.95);
 
   // Dry leaves and paper scraps.
   const scrap = new THREE.InstancedMesh(new THREE.CircleGeometry(0.07, 5).scale(1, 0.55, 1), new THREE.MeshStandardMaterial({ roughness: 0.9, side: THREE.DoubleSide }), 150);
@@ -925,15 +934,14 @@ export function dressStreet(M, assets) {
   for (let i = 0; i < 150; i++) {
     const rnd = (n) => { const s = Math.sin(i * 12.9898 + n * 78.233) * 43758.5453; return s - Math.floor(s); };
     const atKerb = rnd(1) < 0.6;
-    scrap.setMatrixAt(i, new THREE.Matrix4().compose(V(-16 + rnd(2) * 32, 0.075, atKerb ? 32.9 + rnd(3) * 0.5 : 29.5 + rnd(3) * 10), new THREE.Quaternion().setFromEuler(new THREE.Euler(-1.45 + rnd(4) * 0.3, 0, rnd(5) * 6)), V(1, 1, 1).multiplyScalar(0.6 + rnd(6))));
+    scrap.setMatrixAt(i, new THREE.Matrix4().compose(V(-16 + rnd(2) * 32, 0.075, atKerb ? 7.3 + rnd(3) * 0.4 : 2.6 + rnd(3) * 11), new THREE.Quaternion().setFromEuler(new THREE.Euler(-1.45 + rnd(4) * 0.3, 0, rnd(5) * 6)), V(1, 1, 1).multiplyScalar(0.6 + rnd(6))).premultiply(k.place));
     scrap.setColorAt(i, colour.set([0x7a5a26, 0x5c4a20, 0x8d6a35, 0xcfc8b8][i % 4]));
   }
   scrap.receiveShadow = true;
   g.add(scrap);
+  k.build(g);
   return g;
 }
-
-export const POLES = [[-15, 32.1], [-2.35, 32.1], [14.6, 32.1]];
 
 export function buildTank(M) {
   const g = new THREE.Group();
@@ -952,7 +960,7 @@ export function buildTank(M) {
 /* ---------- Scooter ---------- */
 
 // Skins a row of rounded slices, for bodywork.
-function loft(slices, sides = 24) {
+export function loft(slices, sides = 24) {
   const position = [];
   const index = [];
   for (const { y, z, w, h, e = 2.6 } of slices) {
@@ -972,7 +980,7 @@ function loft(slices, sides = 24) {
   g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array((position.length / 3) * 2), 2));
   return g;
 }
-function smooth(slices, steps = 5) {
+export function smooth(slices, steps = 5) {
   const out = [];
   const keys = ['y', 'z', 'w', 'h'];
   for (let i = 0; i < slices.length - 1; i++) {
