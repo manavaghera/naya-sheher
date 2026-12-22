@@ -1,10 +1,15 @@
 <p align="center">
-  <img src="docs/banner.webp" width="100%" alt="The words Naya Sheher being painted over a busy street in Vadodara">
+  <a href="https://nayasheher.vercel.app/"><img src="docs/banner.webp" width="100%" alt="The words Naya Sheher being painted over a busy street in Vadodara"></a>
 </p>
 
 <p align="center">
   <b>You just moved to a new city. Everything is expensive and you know nobody.</b><br>
   Naya Sheher is a 3D browser game about finding cheap, good shops you can trust, before you spend real money.
+</p>
+
+<p align="center">
+  <a href="https://nayasheher.vercel.app/"><img src="docs/play.svg" width="300" alt="Play the game"></a><br>
+  <a href="https://nayasheher.vercel.app/"><b>nayasheher.vercel.app</b></a>
 </p>
 
 <p align="center">
@@ -109,7 +114,7 @@ Put your keys in `.env` before `npm start`, then open http://localhost:4321.
 
 `npm test` checks the game rules.
 
-**Deploy on Vercel:** import this repository with the "Other" preset, add the same keys under Environment Variables, and deploy.
+**Deploy your own on Vercel:** import this repository with the "Other" preset, add the same keys under Environment Variables, and deploy.
 
 ## What's next
 
